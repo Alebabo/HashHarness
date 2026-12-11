@@ -1,113 +1,124 @@
-# HashHarness – Umsetzungsplan (iOS, Sideload)
+# HashHarness – Umsetzungsplan (iOS + Hub, Sideload)
 
 ## Kurzfassung
 
-- Native iOS-App (SwiftUI, iOS 17+), lokal-first, kein eigenes Backend in v1.
-- Ein Chat-Interface für mehrere Anbieter (Anthropic, OpenAI, Google, OpenRouter, optional lokal via Ollama/LM Studio im LAN).
-- Kern-Differenzierung: **Projekte** (eigener Kontext, Dateien, Memory, Standardmodell) und **Skills** (wiederverwendbare Anweisungsblöcke, global oder pro Projekt "immer aktiv").
-- Design: minimalistisch, ChatGPT-ähnlich (Sidebar + Chat, ein Eingabefeld, Modell-Picker oben).
-- Build über GitHub Actions (macOS-Runner) → unsigniertes `.ipa` → Signieren/Installieren via SideStore/AltStore oder Sideloadly.
+- Anforderung: bestehende **Abos** (Claude Pro/Max, ChatGPT Plus/Pro, weitere) nutzen, nicht nur API-Keys.
+- Folge: Eine reine iOS-App ist dafür nicht machbar. Abo-Zugriff ist nur über die **offiziellen Clients der Anbieter** erlaubt (bei Anthropic: Claude.ai und die Claude-Code-CLI). Die CLIs laufen nicht auf iOS.
+- Architektur deshalb zweiteilig:
+  - **Hub** (TypeScript/Node) auf einem dauerhaft laufenden Rechner (Mac mini, Heimserver oder VPS). Er steuert die offiziellen CLIs (`claude`, `codex`, `gemini`) mit deinen Abo-Logins und verwaltet den gesamten Kontext.
+  - **iOS-App** (SwiftUI, Sideload) als minimalistisches Chat-Frontend im Stil von ChatGPT, verbunden über Tailscale.
+- So funktioniert vermutlich auch Turnstone: Das ist eine Mac-App, und die Agents laufen nur, solange der Mac an ist.
+- API-Keys (OpenRouter u. a.) bleiben als Zusatz-Provider möglich.
 
-## Kritischer Punkt vorab: "Alle Abos nutzen"
+## Rechtliche Lage der Abos (Stand Dez. 2026, aus Sekundärquellen)
 
-Consumer-Abos (ChatGPT Plus, Claude Pro/Max, Gemini Advanced) haben **keine offizielle API**. Optionen:
+| Anbieter | Abo in Dritt-Apps | Weg für uns | Risiko |
+|---|---|---|---|
+| Anthropic (Pro/Max) | Seit Feb. 2026 verboten (OAuth-Token nur in Claude Code/Claude.ai, auch nicht im Agent SDK) | Offizielle `claude`-CLI headless auf eigenem Rechner starten | Grauzone: die CLI aus eigener Software zu steuern ist nicht ausdrücklich geregelt; bei Verstoß droht Sperre |
+| OpenAI (Plus/Pro) | Seit DevDay 2026 offizielles "Sign in with ChatGPT" für Partner-Tools | `codex`-CLI im Hub; prüfen, ob der Login auch direkt für eigene Apps freigegeben ist | gering bis mittel |
+| Google (Gemini) | nicht geprüft | `gemini`-CLI im Hub | offen |
+| Grok, Cursor u. a. | nicht geprüft | später | offen |
 
-| Weg | Status | Risiko |
-|---|---|---|
-| API-Keys (BYOK, Pay-per-Token) | offiziell, stabil | Kosten zusätzlich zum Abo |
-| OpenRouter (ein Key, alle Modelle) | offiziell | kleiner Aufschlag |
-| OAuth-Token aus Abo (z. B. Claude-Code-/Codex-Login) wiederverwenden | inoffiziell / teils explizit verboten | Account-Sperre, bricht jederzeit |
-| Web-Session-Scraping | AGB-Verstoß | hoch, wartungsintensiv |
-
-Empfehlung: v1 strikt **BYOK + OpenRouter**. Abo-Nutzung nur, wo ein Anbieter es offiziell für Drittclients erlaubt – vorher pro Anbieter prüfen. Für ein späteres Produkt (nicht nur Sideload) ist das ein Business-Risiko, kein Feature.
+Vor dem Bau die Original-Bedingungen der Anbieter lesen, nicht nur Presseberichte.
 
 ## Architektur
 
 ```
-SwiftUI Views
-   │
-ViewModels (@Observable)
-   │
-ChatService ──► ContextBuilder ──► ProviderRouter ──► Provider-Adapter (Anthropic / OpenAI / Gemini / OpenAI-kompatibel)
-   │                 │                                      │
-SwiftData-Store   Projekte, Skills, Memory, Dateien        SSE-Streaming via URLSession.bytes
-Keychain (API-Keys)
+iPhone (SwiftUI)                         Hub (Node/TS, Mac oder Linux)
+ ├─ Sidebar / Chat / Projekte / Skills    ├─ REST + WebSocket API (Streaming)
+ ├─ lokaler Cache (SwiftData)    ◄──────► ├─ SQLite: Projekte, Chats, Skills, Memory
+ └─ Hub-Token im Keychain       Tailscale ├─ ContextBuilder
+                                          ├─ Runner pro Anbieter
+                                          │    ├─ ClaudeRunner  → claude -p --output-format stream-json
+                                          │    ├─ CodexRunner   → codex exec --json
+                                          │    ├─ GeminiRunner  → gemini -p
+                                          │    └─ ApiRunner     → OpenRouter / API-Keys (optional)
+                                          └─ Workspace je Projekt (Dateien, Skills, CLAUDE.md/AGENTS.md/GEMINI.md)
 ```
 
-- **Persistenz:** SwiftData (Projekte, Chats, Nachrichten, Skills, Memory-Einträge, Dateien-Metadaten). Dateien im App-Container.
-- **Secrets:** API-Keys ausschließlich im Keychain.
-- **Provider-Abstraktion:** ein Protokoll `LLMProvider` mit `stream(request) -> AsyncThrowingStream<Delta>`; einheitliches internes Nachrichtenformat, Adapter übersetzen.
-- **Modellwechsel mitten im Chat:** möglich, da Verlauf im internen Format liegt; Adapter konvertiert.
-- **Sync (später):** CloudKit (mit Sideload/Free-Account nicht verfügbar → erst mit bezahltem Developer-Account) oder eigenes Backend (Supabase).
+- **Hub ist die einzige Wahrheit.** Verlauf, Projekte, Skills und Memory liegen dort. Die App cacht nur.
+- **CLIs im Chat-Modus:** Werkzeuge standardmäßig aus oder eingeschränkt. Pro Projekt optional freischaltbar, für echte Agent-Aufgaben.
+- **Sessions:** Der Hub merkt sich die CLI-Session-ID pro Chat und Anbieter (z. B. `claude --resume`).
+- **Modellwechsel mitten im Chat:** Der Hub speichert den Verlauf in einem eigenen Format. Beim Wechsel startet er eine neue CLI-Session und übergibt Verlauf und Kontext, bei langen Chats als Zusammenfassung plus letzte Nachrichten.
+- **Erreichbarkeit:** Tailscale (keine offenen Ports). Zusätzlich ein Hub-Token zur Authentifizierung.
+- **Warum Node/TS:** Die CLIs sind selbst npm-Pakete. Der Hub läuft gleich auf macOS und Linux und lässt sich in dieser Umgebung entwickeln und testen.
 
-## Datenmodell (v1)
+## Kontext-Management (Kernlogik im Hub)
 
-- `Project`: name, icon/farbe, systemPrompt, defaultModel, activeSkills[], files[], memory[]
-- `Chat`: title, project?, model, createdAt, messages[]
-- `Message`: role, content (Text + Anhänge), model, tokenUsage, createdAt
-- `Skill`: name, beschreibung, instructions (Markdown), scope (global/projekt), mode (`always` | `manual` | `auto`)
-- `MemoryItem`: text, project?, source (manuell/aus Chat extrahiert)
-- `ProviderConfig`: provider, baseURL, keyRef (Keychain), aktivierte Modelle
+Der Kontext wird nicht nur als Prompt übergeben, sondern auch in die nativen Mechanismen der CLIs geschrieben:
 
-## Kontext-Management (Kernlogik)
+| Block | Claude | Codex | Gemini |
+|---|---|---|---|
+| Globale Anweisungen + Projekt-Systemprompt | `CLAUDE.md` im Projekt-Workspace / `--append-system-prompt` | `AGENTS.md` | `GEMINI.md` |
+| Skills | `.claude/skills/<name>/SKILL.md` (nativ) | Skills-Verzeichnis (nativ) | Extension/Prompt-Injection |
+| Projekt-Dateien | Workspace-Ordner | Workspace-Ordner | Workspace-Ordner |
+| Memory | Abschnitt in der Kontextdatei | dito | dito |
 
-Reihenfolge, die `ContextBuilder` pro Anfrage zusammensetzt:
-
-1. Globale Basis-Anweisung (Nutzerprofil, Sprache, Stil)
-2. Globale Skills mit `mode = always`
-3. Projekt-Systemprompt
-4. Projekt-Skills mit `mode = always` + manuell per `/skill` aktivierte
-5. Projekt-Memory (kurze Fakten)
-6. Projekt-Dateien (v1: vollständig, wenn klein; v2: Retrieval/Embeddings)
-7. Chat-Verlauf (gekürzt, wenn Kontextfenster knapp; ältere Teile zusammenfassen)
-
-- Transparenz: Ansicht "Was wird gesendet?" mit Token-Schätzung pro Block.
-- Prompt-Caching (Anthropic/OpenAI) für die statischen Blöcke 1–6 nutzen → spart Kosten.
+- Ein Format für Skills und Projekte, der Hub erzeugt daraus die anbieterspezifischen Dateien.
+- Ansicht "Was wird gesendet?" in der App: zeigt die erzeugten Dateien und Prompt-Blöcke.
 
 ## Skills-Sektion
 
-- Liste aller Skills, Editor (Markdown), Toggle "immer nutzen", Scope global/Projekt.
-- Import im SKILL.md-Format (Frontmatter `name`, `description` + Body) → kompatibel mit bestehenden Claude-Skills.
-- `auto`-Modus (v2): nur `description` wird gesendet, Modell lädt Skill-Inhalt bei Bedarf per Tool-Call nach – spart Kontext.
-- Aufruf im Chat per `/skillname`.
+- Skills im SKILL.md-Format (Frontmatter `name`, `description` + Markdown-Body), kompatibel mit Claude- und Codex-Skills.
+- Modus pro Skill: `always` (wird immer in die Kontextdatei geschrieben), `available` (nativ, Modell lädt bei Bedarf), `manual` (Aufruf per `/name`).
+- Scope: global oder pro Projekt; projektbezogene Skills überschreiben globale mit gleichem Namen.
+- Import aus Ordner oder Git-Repo.
 
-## UI (minimalistisch, ChatGPT-ähnlich)
+## Datenmodell (Hub, SQLite)
 
-- **Sidebar:** Suche, "Neuer Chat", Projekte (aufklappbar mit ihren Chats), lose Chats, unten Einstellungen.
-- **Chat:** Modell-Picker als Titel oben, Nachrichten ohne Bubbles für Assistent, Markdown + Codeblöcke, ein Eingabefeld unten (Anhang, Senden/Stopp).
-- **Projekt-Ansicht:** Anweisungen, Dateien, Memory, aktive Skills, Standardmodell.
-- **Einstellungen:** Anbieter & Keys, Skills, Profil/Basis-Anweisung, Export.
-- Monochrom, Systemschrift, Dark/Light, keine Deko.
+- `Project`: name, systemPrompt, defaultProvider/model, toolsEnabled, workspacePath
+- `Skill`: name, description, body, scope, mode
+- `ProjectSkill`: project, skill, mode-Override
+- `Chat`: title, project?, createdAt
+- `Message`: chat, role, content, provider, model, usage, createdAt
+- `ProviderSession`: chat, provider, cliSessionId
+- `MemoryItem`: project?, text, source
+
+## iOS-App (minimalistisch, ChatGPT-ähnlich)
+
+- **Sidebar:** Suche, "Neuer Chat", Projekte (aufklappbar), lose Chats, Einstellungen.
+- **Chat:** Anbieter/Modell-Picker als Titel, Markdown + Code, ein Eingabefeld mit Senden/Stopp, Streaming über WebSocket.
+- **Projekt-Ansicht:** Anweisungen, Dateien, Memory, aktive Skills, Standardmodell, Werkzeuge an/aus.
+- **Skills-Ansicht:** Liste, Editor, Toggle `always`, Scope.
+- **Einstellungen:** Hub-Adresse + Token, Anbieterstatus (eingeloggt? Limit erreicht?).
+- Monochrom, Systemschrift, Dark/Light.
 
 ## Sideloading
 
-- Kein Mac nötig zum Bauen: GitHub Actions `macos-latest` baut unsigniertes `.ipa` (`xcodebuild archive` mit `CODE_SIGNING_ALLOWED=NO`), Artefakt zum Download.
-- Installation:
-  - **SideStore/AltStore** (kostenlose Apple-ID): 7-Tage-Signatur, max. 3 Apps, Auto-Refresh.
-  - **Bezahlter Developer-Account (99 USD/Jahr):** 1 Jahr gültig, CloudKit/Push möglich, TestFlight als Alternative zum Sideload.
-- Projekt-Setup mit **XcodeGen** (`project.yml`) statt `.xcodeproj` im Repo → in Linux-Umgebung editierbar, auf CI generiert.
+- GitHub Actions (`macos-latest`) baut ein unsigniertes `.ipa` (`CODE_SIGNING_ALLOWED=NO`).
+- Installation über SideStore/AltStore (kostenlose Apple-ID, 7 Tage gültig) oder Sideloadly; mit bezahltem Developer-Account 1 Jahr gültig.
+- Projekt über XcodeGen (`project.yml`), damit es ohne Xcode im Repo pflegbar ist.
+
+## Repo-Struktur
+
+```
+/hub        Node/TS: API, Runner, ContextBuilder, SQLite
+/ios        SwiftUI-App, project.yml (XcodeGen)
+/shared     API-Schema (OpenAPI/JSON), aus dem Swift- und TS-Typen entstehen
+/.github    Workflows: Hub-Tests (Linux), iOS-Build (macOS)
+```
 
 ## Meilensteine
 
-1. **M0 – Gerüst (1–2 Tage):** XcodeGen-Projekt, SwiftUI-Shell (Sidebar + Chat), CI-Workflow baut `.ipa`, Sideload-Test auf Gerät.
-2. **M1 – Chat (2–3 Tage):** Provider-Protokoll, Anthropic + OpenAI-kompatibel (deckt OpenRouter, Ollama ab), Streaming, Keychain, Modell-Picker, SwiftData-Verlauf.
-3. **M2 – Projekte (2–3 Tage):** Projekt-CRUD, Systemprompt, Standardmodell, Dateien (Text/PDF-Extraktion), ContextBuilder.
-4. **M3 – Skills (2 Tage):** Skill-Verwaltung, `always`/`manual`, Slash-Aufruf, SKILL.md-Import.
-5. **M4 – Memory & Transparenz (2 Tage):** Memory-Einträge, "Was wird gesendet"-Ansicht, Token-/Kostenanzeige.
-6. **M5 – Feinschliff:** Gemini-Adapter, Bilder-Input, Suche, Export/Import (JSON), Verlaufs-Zusammenfassung.
-7. **Später:** Sync (CloudKit/Supabase), `auto`-Skills via Tool-Calls, MCP-Client, Embeddings-Retrieval.
+1. **M0 – Machbarkeit (1–2 Tage):** Hub-Prototyp startet `claude -p` und `codex exec` headless, Streaming-JSON wird geparst, Session-Resume funktioniert. Entscheidet, ob der Ansatz trägt.
+2. **M1 – Hub-Kern (3 Tage):** SQLite, REST/WebSocket-API, Chats, Wechsel zwischen Anbietern mit Verlaufsübergabe.
+3. **M2 – iOS-Grundgerüst (2–3 Tage):** XcodeGen, Sidebar + Chat, Verbindung zum Hub, CI-Build, Sideload-Test.
+4. **M3 – Projekte (2–3 Tage):** Workspaces, Systemprompt, Dateien-Upload, Erzeugung der Kontextdateien.
+5. **M4 – Skills (2 Tage):** Skill-Verwaltung, Modi, Generierung pro CLI, Slash-Aufruf.
+6. **M5 – Memory & Transparenz (2 Tage):** Memory, Ansicht "Was wird gesendet?", Anzeige von Status und Limits.
+7. **M6 – Ausbau:** Gemini, API-Fallback (OpenRouter), Bilder, Suche, Export, Werkzeuge pro Projekt.
 
 ## Risiken
 
-- Abo-Nutzung (siehe oben) – größtes Risiko für das Produktversprechen.
-- iOS-Build ohne Mac: Debugging nur über CI-Logs und Gerät; Simulator-Tests nur auf CI.
-- 7-Tage-Signatur mit kostenloser Apple-ID nervt im Alltag.
-- Wettbewerb: TypingMind, Msty, BoltAI, Chatbox, OpenRouter-Chat bieten BYOK-Multimodell bereits; Differenzierung muss über Projekte/Skills/Kontext-Qualität laufen.
+- **Anbieterbedingungen:** Ändert ein Anbieter seine Regeln, fällt der Zugang weg. Das ist das Kernrisiko des Produkts.
+- **Erreichbarkeit:** Ohne laufenden Hub keine App. Mit Mac mini/VPS lösbar, aber Pflicht.
+- **CLIs sind keine Chat-APIs:** Höhere Latenz, Formate können sich mit Updates ändern. Versionen pinnen, Parser testen.
+- **Limits:** Abo-Limits gelten gemeinsam mit Claude.ai/ChatGPT.
+- **Produkt vs. Eigennutzung:** Für dich allein überschaubar. Als Produkt (wie Turnstone) müsste jeder Nutzer seinen eigenen Hub betreiben. Das ist mehr Supportaufwand, und die Bedingungen der Anbieter müssen ausdrücklich passen.
 
 ## Offene Fragen
 
-1. Abo-Frage: BYOK/OpenRouter für v1 ok?
-2. Hast du Zugriff auf einen Mac oder sollen wir komplett über GitHub Actions bauen?
-3. Kostenlose Apple-ID (7 Tage) oder bezahlter Developer-Account?
-4. Welche Anbieter zuerst (Vorschlag: Anthropic, OpenAI, OpenRouter)?
-5. Reine Eigennutzung oder später als Produkt (beeinflusst Backend/Sync-Entscheidung)?
+1. Wo läuft der Hub: eigener Mac, Mac mini oder Linux-VPS?
+2. Welche Abos hast du konkret (Claude Pro/Max, ChatGPT Plus/Pro, Gemini, Grok)?
+3. Reicht im Chat reiner Text, oder sollen die Agents auch Werkzeuge nutzen (Dateien, Web, Code)?
+4. Kostenlose Apple-ID oder bezahlter Developer-Account?
